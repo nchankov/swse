@@ -1306,26 +1306,16 @@ if (!function_exists('process')) {
             exit;
         }
 
-        //Start the session
-        if (session_status() === PHP_SESSION_NONE) {
-            // strict_mode makes PHP refuse a session id it did not issue, which
-            // is what stops an attacker fixing a victim's session in advance.
-            // The cookie is script-inaccessible, and https-only when the request
-            // arrived over https, directly or through a proxy.
-            $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
-                || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https');
+        // The session is lazy. A visitor who already has a session cookie gets
+        // the session back before any action runs. A new visitor gets no session
+        // and no cookie until a page or an action needs one: <!--csrf-->,
+        // setFlash(), a locale prefix, or a write to $_SESSION. Without the
+        // cookie, a proxy or a CDN can cache the page.
+        resumeSession();
 
-            ini_set('session.use_strict_mode', '1');
-            ini_set('session.use_only_cookies', '1');
-            ini_set('session.cookie_httponly', '1');
-            ini_set('session.cookie_samesite', 'Lax');
-
-            if ($isHttps) {
-                ini_set('session.cookie_secure', '1');
-            }
-
-            session_start();
-        }
+        // A write to $_SESSION without a session (for example in an action that
+        // ends with exit) starts the session here, if the headers are not sent
+        register_shutdown_function('persistSessionWrites');
 
         // Get the requested path
         $requestUri = $_SERVER['REQUEST_URI'];
@@ -1371,6 +1361,10 @@ if (!function_exists('process')) {
                 }
 
                 $_ENV['LOCALE'] = $firstSegment;
+
+                // Keep the language for LOCALE_REDIRECT on the next visit.
+                // This needs a session, so a prefixed URL sets the cookie.
+                startSession();
                 $_SESSION['locale'] = $firstSegment;
                 $path = $remaining;
             } else {
@@ -1490,12 +1484,19 @@ if (!function_exists('process')) {
             $actionData = [];
             if ($finalActionFile) {
                 $actionData = executeAction($finalActionRoute, $finalActionsDir);
+
+                // Start the session now if the action wrote to $_SESSION. The
+                // cookie header must go out before the page is sent.
+                persistSessionWrites();
             }
             echo serveFile($finalViewFile, $actionData, $finalPluginName);
             exit;
         } else if ($finalActionFile) {
             // No view, or .json was requested - execute action only (API endpoint)
             $actionData = executeAction($finalActionRoute, $finalActionsDir);
+
+            // Start the session now if the action wrote to $_SESSION
+            persistSessionWrites();
 
             // json_encode leaves < and > alone, so emitting this under the
             // default text/html makes any reflected value executable markup.
@@ -1610,11 +1611,126 @@ if (!function_exists('processLocaleShortcodes')) {
  */
 
 /**
+ * Start the session, with safe cookie settings
+ *
+ * The engine calls this only when a request needs a session, so pages without
+ * forms, flash messages or session data send no cookie. Call it from an action
+ * before session functions such as session_regenerate_id(). It is safe to call
+ * more than once. Values written to $_SESSION before the start are kept.
+ *
+ * @return bool True when the session is active
+ */
+if (!function_exists('startSession')) {
+    function startSession()
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            return true;
+        }
+
+        if (session_status() === PHP_SESSION_DISABLED) {
+            return false;
+        }
+
+        // The cookie is a header, so it cannot go out after the body has started
+        if (headers_sent($file, $line)) {
+            trigger_error("The session cannot start: output started at {$file}:{$line}", E_USER_WARNING);
+            return false;
+        }
+
+        // Keep values that were written before the session started.
+        // session_start() replaces $_SESSION with the stored data.
+        $pending = (isset($_SESSION) && is_array($_SESSION)) ? $_SESSION : [];
+
+        // strict_mode makes PHP refuse a session id it did not issue, which
+        // is what stops an attacker fixing a victim's session in advance.
+        // The cookie is script-inaccessible, and https-only when the request
+        // arrived over https, directly or through a proxy.
+        $isHttps = (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+            || (isset($_SERVER['HTTP_X_FORWARDED_PROTO']) && $_SERVER['HTTP_X_FORWARDED_PROTO'] === 'https');
+
+        ini_set('session.use_strict_mode', '1');
+        ini_set('session.use_only_cookies', '1');
+        ini_set('session.cookie_httponly', '1');
+        ini_set('session.cookie_samesite', 'Lax');
+
+        if ($isHttps) {
+            ini_set('session.cookie_secure', '1');
+        }
+
+        if (!session_start()) {
+            return false;
+        }
+
+        if (!empty($pending)) {
+            $_SESSION = array_replace($_SESSION, $pending);
+        }
+
+        return true;
+    }
+}
+
+/**
+ * Resume the session only when the visitor already has a session cookie
+ *
+ * A visitor without the cookie gets an empty $_SESSION array, so code that
+ * reads it gets no warning, and no session starts.
+ *
+ * @return bool True when the session is active
+ */
+if (!function_exists('resumeSession')) {
+    function resumeSession()
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            return true;
+        }
+
+        $name = session_name();
+
+        if (isset($_COOKIE[$name]) && is_string($_COOKIE[$name]) && $_COOKIE[$name] !== '') {
+            return startSession();
+        }
+
+        if (!isset($_SESSION) || !is_array($_SESSION)) {
+            $_SESSION = [];
+        }
+
+        return false;
+    }
+}
+
+/**
+ * Start the session if code wrote to $_SESSION while no session was active
+ *
+ * Actions written for the old engine, which always started the session, set
+ * $_SESSION values directly. This keeps those values.
+ */
+if (!function_exists('persistSessionWrites')) {
+    function persistSessionWrites()
+    {
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            return;
+        }
+
+        // Nothing to keep. At shutdown, also do nothing when the headers are
+        // already sent, because startSession() can then only warn.
+        if (empty($_SESSION) || !is_array($_SESSION) || headers_sent()) {
+            return;
+        }
+
+        startSession();
+    }
+}
+
+/**
  * Generate or retrieve CSRF token from session
+ *
+ * The token needs a session, so this starts one.
  */
 if (!function_exists('getCsrfToken')) {
-    function getCsrfToken() 
+    function getCsrfToken()
     {
+        startSession();
+
         if (!isset($_SESSION['csrf_token'])) {
             $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
         }
@@ -1630,6 +1746,12 @@ if (!function_exists('getCsrfToken')) {
 if (!function_exists('processCsrfTokens')) {
     function processCsrfTokens($content)
     {
+        // Only a page with a form needs the token, and so a session. Other
+        // pages must not start one, or every page would set a cookie.
+        if (!preg_match('/<!--\s*csrf(?:_token)?\s*-->/i', $content)) {
+            return $content;
+        }
+
         $token = getCsrfToken();
         $csrfField = '<input type="hidden" name="csrf_token" value="' . htmlspecialchars($token, ENT_QUOTES, 'UTF-8') . '">';
 
@@ -1809,6 +1931,17 @@ if (!function_exists('processPaginationShortcode')) {
 if (!function_exists('processFlashMessages')) {
     function processFlashMessages($content)
     {
+        // A page without a flush directive has nothing to show. A visitor
+        // without a session cookie has no messages, so no session starts and
+        // the directives render as nothing, as an empty session did before.
+        if (!preg_match('/<!--\s*flush(?::\s*\w+)?\s*-->/i', $content)) {
+            return $content;
+        }
+
+        if (!resumeSession()) {
+            return preg_replace('/<!--\s*flush(?::\s*\w+)?\s*-->/i', '', $content);
+        }
+
         // Pattern to match <!--flush:key--> for specific flash messages
         $content = preg_replace_callback('/<!--\s*flush:\s*(\w+)\s*-->/i', function ($matches) {
             $key = $matches[1];
@@ -1855,6 +1988,10 @@ if (!function_exists('verifyCsrf')) {
     function verifyCsrf($token = null)
     {
         if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+            // The token is in the session. Without a session cookie, there is
+            // no token, and the check below fails as it must.
+            resumeSession();
+
             if ($token === null) {
                 $token = $_POST['csrf_token'] ?? '';
             }
@@ -1877,6 +2014,9 @@ if (!function_exists('verifyCsrf')) {
 if (!function_exists('redirect')) {
     function redirect($url, $statusCode = 302)
     {
+        // Keep $_SESSION writes made before the redirect, e.g. a login
+        persistSessionWrites();
+
         header("Location: $url", true, $statusCode);
         exit;
     }
@@ -1890,6 +2030,9 @@ if (!function_exists('redirect')) {
 if (!function_exists('json')) {
     function json($data = [], $statusCode = 200)
     {
+        // The session cookie must go out before the body
+        persistSessionWrites();
+
         http_response_code($statusCode);
         header('Content-Type: application/json');
         echo json_encode($data);
@@ -1903,6 +2046,9 @@ if (!function_exists('json')) {
 if (!function_exists('setFlash')) {
     function setFlash($key, $value)
     {
+        // The message is shown on the next request, so it needs a session
+        startSession();
+
         if (!isset($_SESSION['flash'])) {
             $_SESSION['flash'] = [];
         }
@@ -1916,6 +2062,9 @@ if (!function_exists('setFlash')) {
 if (!function_exists('getFlash')) {
     function getFlash($key, $default = null)
     {
+        // Without a session cookie there are no messages to read
+        resumeSession();
+
         if (!isset($_SESSION['flash'][$key])) {
             return $default;
         }
