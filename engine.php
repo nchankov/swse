@@ -1262,7 +1262,7 @@ if (!function_exists('process')) {
             $notFoundPath = resolveLocalized($contentDir . '/404.html');
 
             if (file_exists($notFoundPath) && is_file($notFoundPath)) {
-                readfile($notFoundPath);
+                outputHtml(file_get_contents($notFoundPath));
             } else {
                 // Fallback 404 message if 404.html doesn't exist
                 echo '<!DOCTYPE html>
@@ -1489,7 +1489,7 @@ if (!function_exists('process')) {
                 // cookie header must go out before the page is sent.
                 persistSessionWrites();
             }
-            echo serveFile($finalViewFile, $actionData, $finalPluginName);
+            outputHtml(serveFile($finalViewFile, $actionData, $finalPluginName));
             exit;
         } else if ($finalActionFile) {
             // No view, or .json was requested - execute action only (API endpoint)
@@ -1735,6 +1735,220 @@ if (!function_exists('getCsrfToken')) {
             $_SESSION['csrf_token'] = bin2hex(random_bytes(32));
         }
         return $_SESSION['csrf_token'];
+    }
+}
+
+/**
+ * Tell if the site runs in production
+ *
+ * ENVIRONMENT=PRODUCTION (any letter case) turns production on. The value comes
+ * from .env, or else from the server environment.
+ *
+ * @return bool
+ */
+if (!function_exists('isProduction')) {
+    function isProduction()
+    {
+        $value = isset($_ENV['ENVIRONMENT']) ? $_ENV['ENVIRONMENT'] : getenv('ENVIRONMENT');
+
+        return is_string($value) && strcasecmp(trim($value), 'production') === 0;
+    }
+}
+
+/**
+ * Find the end of a tag, after its closing ">"
+ *
+ * A ">" inside a quoted attribute value does not end the tag.
+ *
+ * @param string $html
+ * @param int $from The position after the tag name
+ * @return int The position after the ">", or the length of $html if the tag
+ *             does not close
+ */
+if (!function_exists('findTagEnd')) {
+    function findTagEnd($html, $from)
+    {
+        $length = strlen($html);
+        $i = $from;
+
+        while ($i < $length) {
+            $i += strcspn($html, "\"'>", $i);
+
+            if ($i >= $length) {
+                return $length;
+            }
+
+            if ($html[$i] === '>') {
+                return $i + 1;
+            }
+
+            // Skip the quoted value. An unclosed quote runs to the end.
+            $quoteEnd = strpos($html, $html[$i], $i + 1);
+
+            if ($quoteEnd === false) {
+                return $length;
+            }
+
+            $i = $quoteEnd + 1;
+        }
+
+        return $length;
+    }
+}
+
+/**
+ * Remove the HTML comments from a rendered page
+ *
+ * The page is read once from start to end, with no regular expression over the
+ * whole page, so a large page cannot hit the PCRE backtrack limit. Tags are
+ * copied as they are, so a "<!--" in an attribute value stays. The text inside
+ * <script>, <style>, <textarea> and <title> is not HTML, so a "<!--" there is
+ * not a comment, and it stays. A comment that is alone on its line is removed
+ * with its line, so the page gets no empty lines. An unclosed comment stays.
+ *
+ * @param string $html
+ * @return string
+ */
+if (!function_exists('stripHtmlComments')) {
+    function stripHtmlComments($html)
+    {
+        $rawTextElements = ['script', 'style', 'textarea', 'title'];
+        $length = strlen($html);
+        $out = '';
+        $pos = 0;
+
+        while ($pos < $length) {
+            $lt = strpos($html, '<', $pos);
+
+            if ($lt === false) {
+                $out .= substr($html, $pos);
+                break;
+            }
+
+            // A comment. "<!-->" and "<!--->" are complete (empty) comments.
+            if (substr($html, $lt, 4) === '<!--') {
+                if (substr($html, $lt + 4, 1) === '>') {
+                    $end = $lt + 5;
+                } else if (substr($html, $lt + 4, 2) === '->') {
+                    $end = $lt + 6;
+                } else {
+                    $close = strpos($html, '-->', $lt + 4);
+
+                    if ($close === false) {
+                        $out .= substr($html, $pos);
+                        break;
+                    }
+
+                    $end = $close + 3;
+                }
+
+                // The indent before the comment: spaces and tabs back to the
+                // line start. Text before $pos is already copied or removed.
+                $indentStart = $lt;
+
+                while ($indentStart > $pos && ($html[$indentStart - 1] === ' ' || $html[$indentStart - 1] === "\t")) {
+                    $indentStart--;
+                }
+
+                $atLineStart = $indentStart === 0 || $html[$indentStart - 1] === "\n";
+
+                // The spaces and tabs after the comment, up to the line end
+                $after = $end;
+
+                while ($after < $length && ($html[$after] === ' ' || $html[$after] === "\t")) {
+                    $after++;
+                }
+
+                if ($after === $length) {
+                    $lineEnd = $length;
+                } else if ($html[$after] === "\n") {
+                    $lineEnd = $after + 1;
+                } else if ($html[$after] === "\r" && substr($html, $after + 1, 1) === "\n") {
+                    $lineEnd = $after + 2;
+                } else {
+                    $lineEnd = null;
+                }
+
+                if ($atLineStart && $lineEnd !== null) {
+                    // The comment fills its whole line: remove the line
+                    $out .= substr($html, $pos, $indentStart - $pos);
+                    $pos = $lineEnd;
+                } else {
+                    // The comment shares its line: keep the spaces around it
+                    $out .= substr($html, $pos, $lt - $pos);
+                    $pos = $end;
+                }
+
+                continue;
+            }
+
+            $out .= substr($html, $pos, $lt - $pos);
+
+            // A start or end tag: copy it as it is, attributes included
+            if (preg_match('/\G<(\/?)([a-zA-Z][a-zA-Z0-9:-]*)/', $html, $matches, 0, $lt)) {
+                $tagEnd = findTagEnd($html, $lt + strlen($matches[0]));
+                $name = strtolower($matches[2]);
+
+                // A raw text element: copy its content up to its end tag
+                if ($matches[1] === '' && in_array($name, $rawTextElements, true)) {
+                    $search = $tagEnd;
+                    $closeTag = false;
+
+                    while (($found = stripos($html, '</' . $name, $search)) !== false) {
+                        $next = substr($html, $found + 2 + strlen($name), 1);
+
+                        // "</scripts" is not the end tag, "</script>" and "</script " are
+                        if ($next === '' || strpos(" \t\r\n\f/>", $next) !== false) {
+                            $closeTag = $found;
+                            break;
+                        }
+
+                        $search = $found + 1;
+                    }
+
+                    if ($closeTag === false) {
+                        $out .= substr($html, $lt);
+                        break;
+                    }
+
+                    $tagEnd = findTagEnd($html, $closeTag + 2 + strlen($name));
+                }
+
+                $out .= substr($html, $lt, $tagEnd - $lt);
+                $pos = $tagEnd;
+                continue;
+            }
+
+            // A doctype ("<!" + text) or a processing instruction ("<" + "?"):
+            // copy up to the ">". (A literal question mark and ">" here would end PHP.)
+            if ($lt + 1 < $length && ($html[$lt + 1] === '!' || $html[$lt + 1] === '?')) {
+                $tagEnd = findTagEnd($html, $lt + 2);
+                $out .= substr($html, $lt, $tagEnd - $lt);
+                $pos = $tagEnd;
+                continue;
+            }
+
+            // Any other "<" is text
+            $out .= '<';
+            $pos = $lt + 1;
+        }
+
+        return $out;
+    }
+}
+
+/**
+ * Send a rendered HTML page to the browser
+ *
+ * In production, the HTML comments are removed first: notes for developers,
+ * "Include not found" messages and directives that did not expand.
+ *
+ * @param string $html
+ */
+if (!function_exists('outputHtml')) {
+    function outputHtml($html)
+    {
+        echo isProduction() ? stripHtmlComments($html) : $html;
     }
 }
 
